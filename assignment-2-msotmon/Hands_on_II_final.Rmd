@@ -1,0 +1,618 @@
+---
+title: "Assignment 2"
+author: "Marta Sotelo (marta.sotelo01@estudiant.upf.edu)"
+date: "Last update: `r format(Sys.time(), '%d %B, %Y')`"      
+output:
+  html_document:
+    toc: true
+    fig_caption: true
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, warning = FALSE, message = FALSE)
+```
+
+
+
+In this practical, we will continue working with the proteomic dataset from the publication
+[**Proteomic and Metabolomic Characterization of COVID-19 Patient Sera**]
+(https://www.sciencedirect.com/science/article/pii/S0092867420306279). 
+
+Begin by loading:
+
+- The proteomic data
+
+- The patient metadata (severity, gender, age), as used in the previous exercise
+
+>We load the proteomic data from Table S2, as well as the patient metadata from Table S1, which will be used to assign each sample to a clinical severity group. The proteomic matrix is transposed to align with standard data processing practices (patients as rows, features as columns). A log2(x + 1) transformation is applied to stabilize the variance, which is highly recommended prior to clustering or PCA. Finally, missing values are imputed as 0, and we apply the threshold defined in the original paper, discarding proteins that are not measured in at least 80% of the patients.
+
+```{r}
+# Import all the necessary libraries
+library(readxl)
+library(dplyr)
+library(ggplot2)
+library(tidyr)
+library(factoextra)
+library(cluster)
+library(patchwork)
+
+# --- LOAD DATA ---
+# Load data from excel: treating "/", "NA", and empty strings as missing values
+df <- read_excel("./raw_data/tabla2.xlsx", sheet = 2, na = c("", "NA", "/"))
+
+# Clean column names (replace spaces with underscores)
+names(df) <- gsub(" ", "_", names(df))
+
+# Remove almost empty column
+df <- df %>% select(-`Gene_Symbol`)
+
+# Load data from table s1 and create the Group column
+df_s1 <- read_excel("/home/marta/Desktop/DMI/assignment_1_msotmon/data/raw_data/table.xlsx", sheet = 2, na = c("", "NA", "/"))
+names(df_s1) <- gsub(" ", "_", names(df_s1))
+df_s1 <- df_s1 %>%
+  mutate(
+    Group = case_when(
+      Group_d == 0 ~ "healthy",
+      Group_d == 1 ~ "non_covid",
+      Group_d == 2 ~ "non_severe",
+      Group_d == 3 ~ "severe"
+    )
+  )
+
+# --- TRANSPOSITION ---
+# Transposition is done to follow the standard data processing norm: patients as rows, and features (proteins measured) as columns
+
+# Save protein names and Patient IDs
+protein_names <- df$Proteins[-1]
+sample_names <- unlist(df[1, -1])
+
+# Create a new df with only the proteomic values
+df_data <- df[-1, -1]
+
+# Create the transposed df
+df_transposed <- as.data.frame(t(df_data))
+
+# Asign names to the columns (proteins) and rows (patients)
+colnames(df_transposed) <- protein_names
+rownames(df_transposed) <- sample_names
+
+# Ensure all values are numeric
+df_transposed <- df_transposed %>%
+  mutate(across(everything(), ~ as.numeric(as.character(.x))))
+
+# Apply log2 to all values, adding +1 to avoid log (0)
+df_transposed <- log2(df_transposed + 1)
+
+# Substitute all missing values by 0 (as they do in the paper)
+df_transposed[is.na(df_transposed)] <- 0
+
+# --- DELETE PROTEINS WITH > 20% OF MISSING VALUES (NOW 0) ACROSS AL PATIENTS ---
+
+threshold <- 0.20
+
+# Identify which proteins surpass the missing value threshold
+# We calculate the proportion of 0s in each column (except Sample_ID)
+proteins_to_delete <- df_transposed %>%
+  summarise(across(everything(), ~ sum(.x == 0) / n())) %>%
+  pivot_longer(everything(), names_to = "protein", values_to = "pct_na") %>%
+  filter(pct_na > threshold) %>%
+  pull(protein)
+
+print(paste("Proteins deleted due to low frequency:", length(proteins_to_delete)))
+
+# Filter the original transposed df to keep only the desired proteins
+df_transposed <- df_transposed %>%
+  select(-any_of(proteins_to_delete))
+```
+
+>After applying the threshold defined in the paper, the number of proteins deleted is 352, and so the total number of features comes down from 791 to 439.
+
+# Exercise 1: Clustering 
+
+The goal of this exercise is to investigate whether patients naturally cluster 
+based on their serum proteomic profiles and to assess whether these clusters are 
+associated with disease severity, even though severity information is not used during clustering.
+
+## K-means clustering
+
+Perform k-means clustering on the proteomic data.
+
+Determine the optimal number of clusters using an appropriate method (e.g. elbow method, silhouette score).
+
+## Hierarchical clustering
+
+Perform hierarchical clustering on the same proteomic data.
+
+Choose a suitable distance metric and linkage method.
+
+Determine the optimal number of clusters.
+
+## Comparison of clustering results
+
+Compare the cluster assignments obtained from k-means and hierarchical clustering.
+
+Assess the concordance between the two methods.
+
+Evaluate whether patients group according to disease severity, despite severity not being used to define the clusters.
+
+>To begin the analysis, we perform K-means clustering. First, we join tables S1 & S2 by their Sample ID to assign the previously mentioned clinical severity group to each sample. Next, we construct a specific matrix for clustering, scaling it via Z-score to normalize the data. Both the elbow and silhouette methods are used to determine the optimal number of clusters, followed by the execution of the K-Means algorithm based on these metrics. For visualization, we apply Principal Component Analysis (PCA) to project the data into a 2D space, using ggplot2 to highlight the clinical severity of each patient with colors, and their mathematical cluster assignment with different shapes.
+
+```{r}
+# --- PREPARE THE DATA FRAME FOR CLUSTERING (LEFT JOIN OF TABLES S1 & S2) ---
+
+# Create a Sample_ID column in the transposed df. This is mandatory to perform the left join with table s1 after
+df_transposed <- df_transposed %>%
+  mutate(Sample_ID = rownames(.)) %>%
+  relocate(Sample_ID)
+
+# Create a small reference table from table s1 with only Patient IDs and Groups
+df_ref <- df_s1 %>%
+  select(MS_ID_b, Group)
+
+# Join the transposed df and the reference df by the corresponding ID columns
+df_final <- df_transposed %>%
+  left_join(df_ref, by = c("Sample_ID" = "MS_ID_b")) %>%
+  # Relocate so that Group and Sample_ID are the first columns
+  relocate(Sample_ID, Group)
+
+# Delete samples without an assigned group
+df_final <- df_final %>%
+  drop_na(Group)
+
+
+# --- K-MEANS CLUSTERING ---
+
+# Select only numeric columns (proteins) for clustering
+# Normalize the data using Z-score (subtract the mean and divide by the std)
+df_clustering <- df_final %>%
+  select(-Sample_ID, -Group) %>%
+  scale()
+
+# Plot the Elbow and Shilouette graphs in parallel
+p_elbow <- fviz_nbclust(df_clustering, kmeans, method = "wss") + 
+  labs(title = "Elbow Method")
+p_sil <- fviz_nbclust(df_clustering, kmeans, method = "silhouette") + 
+  labs(title = "Silhouette Method")
+p_elbow + p_sil
+
+# Perform K-means Clustering
+set.seed(123)
+k <- 4 # Adjusted based on the elbow and shilouette plots
+kmeans_res <- kmeans(df_clustering, centers = k, nstart = 25)
+
+# Add the cluster information to the pre-clustering df
+df_final$Cluster <- as.factor(kmeans_res$cluster)
+
+# --- CLUSTERING VISUALIZATION ---
+
+# Perform Principal Component Analysis (PCA)
+pca_res <- prcomp(df_clustering)
+df_coords <- as.data.frame(get_pca_ind(pca_res)$coord[, 1:2])
+df_plot_final <- cbind(df_coords, df_final) 
+
+# Define custom colors for the clinical severity groups
+my_colors <- c("healthy"="#2ecc71", "non_covid"="#3498db", 
+               "non_severe"="#f1c40f", "severe"="#e74c3c")
+
+# Plot: Clusters and Groups are highlighted to correctly evaluate the clustering results and possible outliers
+ggplot(df_plot_final, aes(x = Dim.1, y = Dim.2)) +
+  # Ellipses with a grey outline to delimit the 4 clusters
+  stat_ellipse(aes(group = Cluster), 
+               color = "grey70", 
+               linetype = "dashed", 
+               geom = "path", 
+               alpha = 0.5) +
+  
+  # Data point representation; color indicates Group severity, form indicates the Cluster
+  geom_point(aes(color = Group, shape = Cluster), size = 3.5) +
+  
+  # Shapes for the clusters
+  scale_shape_manual(values = c(17, 16, 15, 18)) +
+  
+  # Fixed colors for the Group severity
+  scale_color_manual(values = my_colors) +
+  
+  labs(title = "PCA: K-means Clustering",
+       subtitle = "Points colored by clinical status | Discontinuous ellipses = K-means Clusters",
+       x = "PC1", y = "PC2",
+       color = "Clinical Status",
+       shape = "Mathematical Cluster") +
+  theme_minimal() +
+  theme(legend.position = "right")
+```
+
+>After performing the K-Means clustering, the PCA plot reveals that clusters 1 and 4 are highly distant from the main data distribution and consist of only 3 and 2 patients, respectively. We consider these patients as biological or technical outliers and remove them in the following code. After, we will re-run the K-Means algorithm and the PCA to evaluate the definitive grouping of the main cohort.
+
+```{r}
+# --- OUTLIER REMOVAL AND K-MEANS RE-CLUSTERING ---
+
+# Obtain a new list of patient IDs without the outliers explained before
+ids_no_outliers <- df_plot_final %>%
+  filter(Dim.1 < 12) %>%
+  pull(Sample_ID)
+
+# Filter the final df to discard the outliers
+df_final_no_outliers <- df_final %>%
+  filter(Sample_ID %in% ids_no_outliers)
+
+# New clustering matrix without outliers
+df_clustering_no_outliers <- df_final_no_outliers %>%
+  select(-Sample_ID, -Group, -Cluster) %>%
+  scale()
+
+# # Plot the Elbow and Shilouette graphs in parallel
+p_elbow <- fviz_nbclust(df_clustering_no_outliers, kmeans, method = "wss") + 
+  labs(title = "Elbow Method")
+p_sil <- fviz_nbclust(df_clustering_no_outliers, kmeans, method = "silhouette") + 
+  labs(title = "Silhouette Method")
+
+p_elbow + p_sil
+
+# Perform K-means Clustering again
+set.seed(123)
+kmeans_no_outliers <- kmeans(df_clustering_no_outliers, centers = 2, nstart = 25)
+
+# Add the cluster information to the pre-clustering df
+df_final_no_outliers$Cluster_no_outliers <- as.factor(kmeans_no_outliers$cluster)
+
+# Perform Principal Component Analysis (PCA) on the clean data
+pca_no_outliers <- prcomp(df_clustering_no_outliers)
+df_coords_no_outliers <- as.data.frame(get_pca_ind(pca_no_outliers)$coord[, 1:2])
+df_plot_final_no_outliers <- cbind(df_coords_no_outliers, df_final_no_outliers)
+
+# Plot: Clusters and Groups are highlighted
+ggplot(df_plot_final_no_outliers, aes(x = Dim.1, y = Dim.2)) +
+  stat_ellipse(aes(group = Cluster_no_outliers), 
+               color = "grey70", 
+               linetype = "dashed", 
+               geom = "path", 
+               alpha = 0.5) +
+  geom_point(aes(color = Group, shape = Cluster_no_outliers), size = 3.5) +
+  scale_shape_manual(values = c(17, 16)) +
+  scale_color_manual(values = my_colors) +
+
+  labs(title = "PCA: K-means Clustering after Outlier Removal",
+       subtitle = "Points colored by clinical status | Discontinuous ellipses = K-means Clusters",
+       x = "PC1", y = "PC2",
+       color = "Clinical Status",
+       shape = "Mathematical Cluster") +
+  theme_minimal() +
+  theme(legend.position = "right")
+```
+
+>After outlier removal, the elbow and silhouette plots indicate that the optimal number of clusters is now k=2. We perform K-Means clustering on this refined dataset, and the resulting PCA plot clearly shows two distinct major clusters. In the next section, we will perform hierarchical clustering using this same outlier-free matrix to compare the grouping structures.
+
+```{r}
+# --- HIERARCHICAL CLUSTERING ---
+
+# Calculate distance and perform clustering
+distance <- dist(df_clustering_no_outliers, method = "euclidean")
+hc_res <- hclust(distance, method = "ward.D2")
+
+data_matrix <- as.matrix(df_clustering_no_outliers)
+
+# 2. Force fviz_nbclust to use k weights starting from 2
+# We use k.max to define the range
+p_elbow_hc <- fviz_nbclust(df_clustering_no_outliers, 
+                           kmeans, 
+                           method = "wss", 
+                           k.max = 10) + 
+  labs(title = "Elbow Method (Hierarchical)")
+
+# La solución definitiva: definimos el rango de k explícitamente de 2 a 10
+p_sil_hc <- fviz_nbclust(df_clustering_no_outliers, 
+                         FUNcluster = factoextra::hcut, 
+                         method = "silhouette", 
+                         k.max = 10) + 
+  labs(title = "Silhouette Method")
+
+# Display
+p_elbow_hc + p_sil_hc
+
+# Cut the tree based on the elbow and shilouette plots
+k_hc <- 2 
+groups_hc <- cutree(hc_res, k = k_hc)
+
+# Añadir a nuestro dataframe de dibujo
+df_plot_final_no_outliers$Cluster_HC <- as.factor(groups_hc)
+
+# Dendrogram: fundamental graphic for observing the grouping of pacients
+fviz_dend(hc_res, k = k_hc, 
+          cex = 0.5, 
+          k_colors = "jco",
+          type = "rectangle", 
+          rect = TRUE, 
+          main = "Patient Dendrogram (Ward.D2)")
+
+# Plot: Clusters and Groups are highlighted to compare K-Means and Hierarchical Clustering correctly
+ggplot(df_plot_final_no_outliers, aes(x = Dim.1, y = Dim.2, color = Group, shape = Cluster_HC)) +
+  stat_ellipse(aes(group = Cluster_HC), linetype = "dashed", color = "grey") +
+  geom_point(size = 3.5) +
+  scale_color_manual(values = my_colors) +
+  labs(title = "PCA: Hierarchical Clustering",
+       subtitle = "Points colored by clinical status | Discontinuous ellipses = Hierarchical Clusters",
+       x = "PC1", y = "PC2",
+       color = "Clinical Status",
+       shape = "Mathematical Cluster") +
+  theme_minimal()
+```
+
+>The elbow and silhouette plots suggested cutting the hierarchical tree into k=2 groups, which is visually confirmed by the dendrogram. The resulting PCA plot displays two distinct major clusters that are highly concordant with the K-Means results. However, there is a slight difference in cluster sizes: the group that was smaller in the K-Means analysis appears larger in the Hierarchical results. This shift in the number of patients per group is visible within the cluster ellipses on the PCA plot.
+
+>When evaluating the clinical groups, the 'healthy' and 'severe' cohorts are distributed identically across both clustering methods: all 'healthy' patients (except one) fall into Cluster 1, while all 'severe' patients are grouped in Cluster 2. In contrast, the 'non-covid' and 'non-severe' patients exhibit minor assignment changes between K-Means and Hierarchical Clustering. These patients are located in the boundary between the two clusters, meaning some are assigned to one cluster or the other depending on the algorithm's specific distance metric.
+
+>This distribution and overlap make perfect clinical sense. As described in the study's methodology, the 'non_covid' cohort consists of patients who tested negative for SARS-CoV-2 but presented with similar clinical characteristics to COVID-19 patients (e.g., respiratory symptoms). Because they share a similar baseline of mild-to-moderate systemic illness with the 'non_severe' COVID-19 group, their proteomic profiles naturally overlap. 
+
+>The algorithm—despite being completely unsupervised and unaware of clinical status—successfully separates the most extreme phenotypes ('healthy' vs. 'severe') because their proteomic profiles are clearly distinct. Meanwhile, the 'middle' groups represent intermediate clinical states, leading to a natural dispersion and overlap between the two main clusters.
+
+
+# Exercise 2: Dimensionality reduction 
+
+In this exercise, you will apply dimensionality reduction techniques to visualize the structure of the proteomic data and identify the main sources of variance.
+
+## Principal Component Analysis (PCA)
+
+Perform PCA on the proteomic dataset.
+
+>We already performed PCA on the proteomic dataset in Exercise 1 to visualize the clustering results. Therefore, we will extract the variance percentages from that object and proceed directly to generate Figure S2.
+
+Generate a figure similar to Figure S2, panel B, but using PCA. Color the samples by disease severity.
+
+```{r}
+# Extract the explained variance of each principal component
+var_expl <- pca_no_outliers$sdev^2 / sum(pca_no_outliers$sdev^2) * 100
+pc1_lab <- paste0("PC1 (", round(var_expl[1], 1), "%)")
+pc2_lab <- paste0("PC2 (", round(var_expl[2], 1), "%)")
+
+# Plot using the explained variance in the axis
+ggplot(df_plot_final_no_outliers, aes(x = Dim.2, y = Dim.1, color = Group)) +
+  geom_point(size = 3.5) +
+  scale_color_manual(values = my_colors) +
+  scale_y_reverse() +
+  scale_x_reverse() +
+  labs(title = "Principal Component Analysis (PCA) of sera samples\nusing 439 measured proteins in the training cohort",
+       subtitle = "Points colored by clinical status",
+       x = pc2_lab, y = pc1_lab,
+       color = "Clinical Status") +
+  theme_minimal()
+```
+
+
+Answer the following questions:
+
+- Which proteins contribute most strongly to principal component 1 (PC1)? (top 20)  
+
+- Which proteins contribute most strongly to principal component 2 (PC2)? (top 20)
+
+```{r}
+# Extract the "weight" (loadings) of each protein in the principal components
+loadings <- as.data.frame(pca_no_outliers$rotation)
+
+# Extract the top 20 proteins for PC1 (sorted by absolute value)
+top_20_pc1 <- loadings %>% 
+  arrange(desc(abs(PC1))) %>% 
+  head(20) %>% 
+  rownames()
+
+# Extract the top 20 proteins for PC2 (sorted by absolute value)
+top_20_pc2 <- loadings %>% 
+  arrange(desc(abs(PC2))) %>% 
+  head(20) %>% 
+  rownames()
+
+print("Top 20 proteins driving variance along PC1:")
+print(top_20_pc1)
+
+print("Top 20 proteins driving variance along PC2:")
+print(top_20_pc2)
+```
+
+- What biological or clinical factors appear to drive the variance along PC1?
+
+>Based on the PCA plot, the variance along PC1 (13.5%) is primarily driven by the general severity of illness and systemic inflammatory response, rather than just the presence of SARS-CoV-2. The PC1 axis creates a clear biological trajectory: it separates the asymptomatic 'healthy' controls at one extreme from the highly inflamed 'severe' COVID-19 patients at the other. Crucially, the 'non_severe' COVID-19 patients and the 'non_covid' patients (who have similar respiratory symptoms but tested negative) cluster together in the middle. This indicates that PC1 captures the escalating physiological response to respiratory infection, culminating in the severe systemic state of critical COVID-19.
+
+- What is driving the variance along PC2?
+
+>The variance along PC2 (7.9%) appears to capture differences that are independent of the main inflammatory severity gradient. Since patients from various groups are spread across this axis, PC2 is likely driven by baseline individual differences (such as age, gender, or underlying comorbidities). Additionally, because the 'non_covid' and 'non_severe' groups show some overlapping but dispersed distributions along this axis, PC2 might also capture the subtle proteomic differences between a specific SARS-CoV-2 viral response versus a non-specific response to other respiratory pathogens.
+
+## t-SNE
+
+Perform t-SNE on the proteomic data. Run the analysis using two different perplexity values. 
+Visualize the results, coloring samples by disease severity.
+
+```{r}
+library(Rtsne)
+
+# --- t-SNE 1: Perplexity = 5 ---
+set.seed(123) 
+tsne_res_5 <- Rtsne(df_clustering_no_outliers, dims = 2, perplexity = 5, max_iter = 500)
+
+# Prepare a df for perplexity 5
+df_tsne_5 <- as.data.frame(tsne_res_5$Y)
+colnames(df_tsne_5) <- c("tsne1", "tsne2")
+df_tsne_5 <- cbind(df_tsne_5, df_final_no_outliers)
+
+# Plot for perplexity 5
+ggplot(df_tsne_5, aes(x = tsne1, y = tsne2, color = Group)) +
+  geom_point(size = 3.5, alpha = 0.8) +
+  scale_color_manual(values = my_colors) + 
+  labs(title = "t-SNE Dimensionality Reduction",
+       subtitle = "Perplexity = 5",
+       x = "t-SNE 1", y = "t-SNE 2", color = "Clinical Group") +
+  theme_minimal()
+
+# --- t-SNE 2: Perplexity = 20 ---
+set.seed(123)
+tsne_res_20 <- Rtsne(df_clustering_no_outliers, dims = 2, perplexity = 20, max_iter = 500)
+
+# Prepare a df for perplexity 15
+df_tsne_20 <- as.data.frame(tsne_res_20$Y)
+colnames(df_tsne_20) <- c("tsne1", "tsne2")
+df_tsne_20 <- cbind(df_tsne_20, df_final_no_outliers)
+
+# Plot for perplexity 15
+ggplot(df_tsne_20, aes(x = tsne1, y = tsne2, color = Group)) +
+  geom_point(size = 3.5, alpha = 0.8) +
+  scale_color_manual(values = my_colors) + 
+  labs(title = "t-SNE Dimensionality Reduction",
+       subtitle = "Perplexity = 20",
+       x = "t-SNE 1", y = "t-SNE 2", color = "Clinical Group") +
+  theme_minimal()
+```
+
+>The t-SNE analysis was performed across different perplexity values to assess the proteomic structure. At a low perplexity (5), the data appears fragmented, reflecting individual variance rather than group-level patterns. However, increasing the perplexity to 20 reveals a more stable global structure, where 'healthy' and 'severe' cohorts begin to form distinct territories at opposite ends of the distribution.
+
+>Consistent with the PCA results, the 'non_covid' and 'non_severe' groups show significant overlap even at a higher perplexity. This confirms that the biological similarity between these two symptomatic groups is a robust feature of the dataset. While PCA displayed this overlap as an intermediate stage along a linear gradient of severity, t-SNE reinforces that even in a non-linear, neighbor-based dimensional space, their proteomic signatures are too intertwined to form distinctly isolated clusters.
+
+##  UMAP
+
+Perform UMAP on the proteomic data. Visualize the results, coloring samples by disease severity.
+
+```{r}
+library(umap)
+
+# Configure UMAP parameters
+custom_config <- umap.defaults
+custom_config$n_neighbors <- 20 
+custom_config$min_dist <- 0.1   
+
+# Run UMAP
+set.seed(123) 
+umap_res <- umap(df_clustering_no_outliers, config = custom_config)
+
+# Prepare df for plotting
+df_umap <- as.data.frame(umap_res$layout)
+colnames(df_umap) <- c("UMAP1", "UMAP2")
+df_umap <- cbind(df_umap, df_final_no_outliers)
+
+# Plot UMAP
+ggplot(df_umap, aes(x = UMAP1, y = UMAP2, color = Group)) +
+  geom_point(size = 3.5, alpha = 0.8) +
+  scale_color_manual(values = my_colors) +
+  labs(title = "UMAP Dimensionality Reduction",
+       subtitle = paste("n_neighbors =", custom_config$n_neighbors),
+       x = "UMAP 1", y = "UMAP 2",
+       color = "Clinical Group") +
+  theme_minimal()
+```
+
+>The comparison between PCA, t-SNE, and UMAP reveals consistent biological patterns across different mathematical frameworks. PCA, as a linear method, established a primary gradient of disease severity along PC1. Both t-SNE (perplexity = 20) and UMAP (n_neighbors = 20) reinforced this by isolating the 'healthy' and 'severe' phenotypes at opposite ends of the projected space.
+
+>Most importantly, all three methods consistently show a significant overlap between 'non_covid' and 'non_severe' patients. This confirms that the systemic proteomic response to respiratory illness is remarkably similar regardless of whether the underlying cause is SARS-CoV-2 or another pathogen. While the 'severe' COVID-19 state triggers a unique and extreme proteomic signature, the intermediate symptomatic stages remain intertwined, suggesting that the host's general inflammatory response dominates the proteomic landscape in these groups.
+
+# Heatmap visualization
+
+From Table S6 (Differentially Expressed Proteins and Metabolites), select the differentially expressed proteins between Severe and Healthy patients. Generate a heatmap of these proteins.
+
+Add annotation tracks for:   
+
+  - Group   
+  
+  - Gender  
+   
+  - Age  
+
+```{r}
+library(pheatmap)
+
+# --- HEATMAP VISUALIZATION ---
+
+# Load the DEPs from Table S6 (Sheet 4: Severe vs Healthy)
+dep_data <- read_excel("raw_data/table_6.xlsx", sheet = 4, na = c("", "NA", "/"))
+deps_list <- dep_data$Proteins
+
+# Filter df_clustering_no_outliers for these proteins
+mat_heatmap <- df_clustering_no_outliers[, colnames(df_clustering_no_outliers) %in% deps_list]
+
+# Force to numeric matrix
+mat_heatmap_matrix <- as.matrix(mat_heatmap)
+class(mat_heatmap_matrix) <- "numeric"
+
+# Transpose for heatmap (Proteins as rows, Samples as columns)
+mat_heatmap_t <- t(mat_heatmap_matrix)
+
+# Assign the Sample IDs from df_final_no_outliers to the matrix columns
+colnames(mat_heatmap_t) <- df_final_no_outliers$Sample_ID
+
+# Prepare annotation tracks
+annotation_df <- df_s1 %>% 
+  select(Sample_ID = MS_ID_b, 
+         Group = Group_d, 
+         Age = `Age_(year)`, 
+         Sex = Sex_g) %>%
+  # Filter to keep only samples present in our current dataset (after outlier removal)
+  filter(Sample_ID %in% df_final_no_outliers$Sample_ID) %>%
+  mutate(Group = case_when(
+    Group == 0 ~ "healthy",
+    Group == 1 ~ "non_covid",
+    Group == 2 ~ "non_severe",
+    Group == 3 ~ "severe"
+  )) %>%
+  tibble::column_to_rownames("Sample_ID")
+
+annotation_df <- annotation_df[colnames(mat_heatmap_t), , drop = FALSE]
+
+# Convert categorical variables to factors
+annotation_df$Group <- as.factor(annotation_df$Group)
+annotation_df$Sex <- as.factor(annotation_df$Sex)
+
+# Heatmap Plot
+# Create a high-contrast color palette (Blue = Low, White = Mean, Red = High)
+my_heatmap_colors <- colorRampPalette(c("navy", "white", "firebrick3"))(100)
+
+# 2. Cap the Z-score scale between -2 and 2 to reveal hidden patterns
+my_breaks <- seq(-2, 2, length.out = 101)
+
+# 3. Generate the High-Contrast Heatmap
+pheatmap(mat_heatmap_t, 
+         annotation_col = annotation_df,
+         annotation_colors = list(Group = my_colors),
+         color = my_heatmap_colors,              
+         breaks = my_breaks,                      
+         scale = "row",           
+         clustering_distance_rows = "euclidean",
+         clustering_distance_cols = "euclidean",
+         clustering_method = "complete",
+         show_colnames = FALSE,   
+         show_rownames = FALSE,                   
+         main = "Heatmap: DEPs (Severe vs. Healthy)")
+
+# --- PCA CONTRIBUTOR ANALYSIS ---
+
+# Extract absolute loadings (rotation) from the PCA object without outliers
+loadings <- abs(pca_no_outliers$rotation)
+
+# Identify Top 50 contributors for PC1 and PC2
+top50_pc1 <- rownames(loadings[order(loadings[, "PC1"], decreasing = TRUE), ])[1:50]
+top50_pc2 <- rownames(loadings[order(loadings[, "PC2"], decreasing = TRUE), ])[1:50]
+
+# Calculate intersection with DEPs
+overlap_pc1 <- intersect(deps_list, top50_pc1)
+overlap_pc2 <- intersect(deps_list, top50_pc2)
+
+# Display results
+cat("Number of DEPs among Top 50 PC1 contributors:", length(overlap_pc1), "\n")
+cat("Number of DEPs among Top 50 PC2 contributors:", length(overlap_pc2), "\n")
+```
+
+
+Comment on any visible patterns or associations between protein expression and the annotations.
+
+>The heatmap demonstrates a robust and natural segregation of patients based on their clinical Group. The hierarchical clustering grouped the 'severe' patients into a highly distinct cluster characterized by two major blocks of protein expression: one set of proteins is strongly upregulated (deep red), while another is heavily downregulated (dark blue). The 'healthy' patients form a separate cluster exhibiting the exact inverse expression profile, visually confirming that these differentially expressed proteins (DEPs) are highly effective biomarkers for the presence of severe COVID-19 compared to a healthy baseline.
+
+>When examining the clinical annotations, the 'severe' patient cluster visibly aligns with higher Age values (indicated by the darker green bands), demonstrating a clear association between advanced age and the severe COVID-19 proteomic signature. In contrast, the Sex distribution appears more evenly scattered across the dendrogram branches, suggesting that age and clinical status are the dominant factors driving these specific protein expression patterns.
+
+>Including the intermediate groups adds crucial biological context. The clustering of non_severe patients reveals whether these proteins act on a continuous severity gradient rather than a simple on/off switch. Meanwhile, the non_covid patients, who had similar symptoms but tested negative, serve as a vital clinical control. Their separation from the severe cluster confirms whether this protein signature is highly specific to SARS-CoV-2 infection, rather than just a general inflammatory response to respiratory illness.
+
+Are these proteins among the top contributors to PC1 or PC2? Use the top 50 proteins contributing to PC1 and PC2 to support your interpretation.
+
+>These differentially expressed proteins are overwhelmingly the primary contributors to PC1. The intersection analysis reveals a perfect overlap: 50 out of the 50 top proteins driving Principal Component 1 (PC1) are DEPs from the Severe vs. Healthy comparison. Conversely, 0 out of the 50 top contributors to PC2 are DEPs from this list.
+
+>This perfect segregation confirms that PC1 mathematically represents the primary "disease severity axis." Because PC1 captures the maximum amount of variance in the total dataset, the fact that its main drivers are exclusively these severity-related DEPs proves that the physiological response to severe COVID-19 is the single largest source of biological variation among these patients. Furthermore, the complete absence of these DEPs in PC2 indicates that the second principal component represents orthogonal variance, such as natural baseline differences or technical noise, that is independent of the COVID-19 pathology.
+
+
+# session info {.unnumbered}
+
+```{r, results='asis',  echo=FALSE, message=FALSE }
+sessionInfo()
+```
